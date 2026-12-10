@@ -36,3 +36,10 @@ ExportOptions*.plist
 *.sqlite3-shm
 *.db
 *.log
+
+# Android local build and signing
+Android/.gradle/
+Android/**/build/
+Android/local.properties
+*.jks
+*.keystore

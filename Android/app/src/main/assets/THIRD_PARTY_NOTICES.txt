@@ -1,0 +1,9 @@
+Chasing Manga for Android
+
+Kotlin and kotlinx.coroutines — JetBrains — Apache License 2.0
+AndroidX, Jetpack Compose and Material Components — Android Open Source Project — Apache License 2.0
+OkHttp and Okio — Square — Apache License 2.0
+Coil — Coil contributors — Apache License 2.0
+Jsoup — Jonathan Hedley and contributors — MIT License
+
+Original license texts and attribution are distributed by each dependency in its source repository. Website manga content is owned by its respective copyright holders and is not licensed or distributed as part of this application.

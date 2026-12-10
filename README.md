@@ -36,6 +36,10 @@ Swift / SwiftUI 原生漫画阅读器，支持 iOS 17+ 与 macOS 14+，每端保
 - 纵向滚动、逐页、左右阅读方向、macOS 双页、缩放与页内进度。
 - 优先当前页、有限预加载、独立缓存/离线目录，过期资源重新取地址。
 
+## Android
+
+Kotlin / Jetpack Compose 原生安卓客户端，最低 Android 8.0，使用同样的书架、推荐、发现、更新四页与漫画源、阅读、离线下载功能。构建说明见 [Android 工程](Android/README.md)，签名 APK 由 `scripts/package-android.sh` 生成到本地交付目录。
+
 ## macOS 直接使用
 
 解压 `ChasingManga-0.3.11-macOS-universal.zip`，将 `ChasingManga.app` 拖入 Applications 后打开。兼容 Apple Silicon 与 Intel，最低 macOS 14；本机实际运行验证为 Apple Silicon。当前使用本地临时签名，未做 Developer ID 公证。
