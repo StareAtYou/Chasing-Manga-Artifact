@@ -56,16 +56,18 @@ public struct DM5Adapter: SourceAdapter {
         let links = try doc.select("#chapterlistload a, #chapter-list-1 a, .chapter-list a, #detail-list-select-1 a, .view-comment-sub a[href^='/m']").array()
         for link in links {
             guard let url = resolvedWebURL(try link.attr("href"), relativeTo: work.url), url.path.range(of: #"^/m\d+/?$"#, options: .regularExpression) != nil, seen.insert(url).inserted else { continue }
-            let access: ChapterAccess = try link.hasClass("pay") || link.select(".vip,.pay").size() > 0 ? .paid : .available
-            result.append(Chapter(id: ChapterID(sourceWorkID: work.id, externalID: semanticID(url)), title: try link.text(), url: url, ordinal: result.count, access: access))
+            let access: ChapterAccess = try link.hasClass("pay") || link.select(".vip,.pay,.detail-lock").size() > 0 ? .paid : .available
+            result.append(Chapter(id: ChapterID(sourceWorkID: work.id, externalID: semanticID(url)), title: try link.select(".info > .title").first()?.ownText() ?? (link.ownText().isEmpty ? link.text() : link.ownText()), url: url, ordinal: result.count, access: access))
         }
-        return result.reversed().enumerated().map { index, chapter in Chapter(id: chapter.id, title: chapter.title, url: chapter.url, ordinal: index, access: chapter.access) }
+        let ascending = try doc.select("#detail-list-select-1.view-detail-list").size() > 0
+        return (ascending ? result : Array(result.reversed())).enumerated().map { index, chapter in Chapter(id: chapter.id, title: chapter.title, url: chapter.url, ordinal: index, access: chapter.access) }
     }
     private struct ReaderData: Sendable { let count: Int; let parameters: [String: String] }
     private func readerData(chapter: Chapter, context: ParserContext) async throws -> ReaderData {
         guard chapter.access == .available else { if chapter.access == .login { throw MangaError.requiresLogin }; throw MangaError.chapterUnavailable }
         let html = try await context.text(chapter.url)
-        _ = try checked(html)
+        let checkedDocument = try checked(html)
+        if try checkedDocument.select(".view-pay").size() > 0 { throw MangaError.chapterUnavailable }
         if DM5ReaderData.captures(#"DM5_IS_PAY\s*=\s*(1|true)"#, in: html) != nil { throw MangaError.chapterUnavailable }
         guard let countText = DM5ReaderData.captures(#"DM5_IMAGE_COUNT\s*=\s*(\d+)"#, in: html)?.first, let count = Int(countText), (1...1000).contains(count),
               let cid = DM5ReaderData.captures(#"DM5_CID\s*=\s*(\d+)"#, in: html)?.first,

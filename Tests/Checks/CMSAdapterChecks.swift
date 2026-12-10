@@ -36,10 +36,18 @@ private func cmsPageContext(_ source: Source, _ fixture: String, duokan: Bool) t
     return ParserContext(source: source, client: FixtureHTTPClient([chapter.url.absoluteString: textResponse(try fixtureText(fixture), chapter.url)]))
 }
 public let cmsAdapterChecks: [Check] = [
+    Check("CMSSourceTests.mhpicRequiresChapterRefererDespiteStaleMetadata") {
+        let source = cmsSource("www.duokanmh.com")
+        let chapter = cmsChapter(source, duokan: true)
+        let pages = try await cmsAdapter(source).pages(chapter: chapter, context: cmsPageContext(source, "duokan-cms-mhpic", duokan: true))
+        try expect(pages.map { $0.request.referer } == [chapter.url, chapter.url, nil, nil], "Only the mhpic.net domain and its subdomains require chapter referer; unrelated CDNs retain no_referrer")
+    },
     Check("CMSSourceTests.builtinsAppendBothWithoutChangingExistingIdentities") {
         let all = BuiltinSources.candidates()
-        try expect(all.count == 14 && all[9].baseURL.host == "www.duokanmh.com" && all[10].baseURL.host == "www.fengchemh.com", "Both requested sources must be appended")
-        for index in 0..<9 { try expect(all[index].id.rawValue == UUID(uuidString: "00000000-0000-0000-0000-" + String(format: "%012d", 100 + index)), "Existing source identities must not move") }
+        try expect(all.first { $0.baseURL.host == "www.duokanmh.com" }?.id.rawValue.uuidString.hasSuffix("000000000109") == true, "Available CMS source retains its persisted identity")
+        if let fengche = all.first(where: { $0.baseURL.host == "www.fengchemh.com" }) {
+            try expect(fengche.id.rawValue.uuidString.hasSuffix("000000000110"), "Existing source identities must not move")
+        }
     },
     Check("CMSSourceTests.listingsKeepCoversTitlesAndScope") {
         for (host, html) in [("www.duokanmh.com",duokanHome),("www.fengchemh.com",fengcheHome)] {
@@ -131,9 +139,9 @@ public let cmsAdapterChecks: [Check] = [
         try expect(result.channels.contains{$0.genre=="国漫"} && result.channels.contains{$0.genre=="热血"},"Region/category navigation must survive repeated More links to the same URL")
         try expect(!result.channels.contains{$0.genre?.contains("更多")==true},"Arrow-decorated navigation labels are not categories")
     },
-    Check("CMSSourceTests.boundBuiltinSearchSurvivesFailedProbe") {
+    Check("CMSSourceTests.boundCustomSearchRequiresSuccessfulProbe") {
         let root = try Samples.temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
-        let source = BuiltinSources.candidates().first { $0.baseURL.host == "www.fengchemh.com" }!
+        let source = cmsSource("www.fengchemh.com")
         let work = source.baseURL.appendingPathComponent("comic/hero"); let first = source.baseURL.appendingPathComponent("chapter/one.html"); let last = source.baseURL.appendingPathComponent("chapter/two.html")
         let image = URL(string: "https://images.test/2.webp")!; let encrypted = URL(string: "https://img1.baipiaoguai.org/book/content/1.bin")!; let vector = try cmsImageVector()
         let client = FixtureHTTPClient([source.baseURL.absoluteString: textResponse(fengcheHome, source.baseURL), work.absoluteString: textResponse(fengcheWork, work), first.absoluteString: textResponse(try fixtureText("fengche-cms-encrypted"), first), last.absoluteString: textResponse(try fixtureText("fengche-cms-encrypted"), last), encrypted.absoluteString: ResourceResponse(data: vector.cipher, finalURL: encrypted, statusCode: 200), image.absoluteString: ResourceResponse(data: vector.plain, finalURL: image, statusCode: 200)])
@@ -144,7 +152,10 @@ public let cmsAdapterChecks: [Check] = [
         let inspection = try await service.inspectCatalog(sourceID: source.id)
         let latest = try await store.source(id: source.id)!
         try expect(inspection.errors["search"] != nil && !latest.capabilities.contains(.search), "Reproduce a bound reader with a failed search probe")
-        try expect(SearchScope.source(source.id).sourceIDs(in: [latest]) == [source.id], "Known built-in search remains selectable after successful binding and a failed probe")
+        try expect(SearchScope.source(source.id).sourceIDs(in: [latest]).isEmpty, "Custom sources need a successful search probe before being selectable")
+        var active = BuiltinSources.candidates().first { $0.baseURL.host == "www.duokanmh.com" }!
+        active.binding = ParserBinding(parserID: "duokan-cms")
+        try expect(SearchScope.source(active.id).sourceIDs(in: [active]) == [active.id], "Available built-in search remains selectable with its valid binding after a failed probe")
     },
     Check("CMSSourceTests.customSourceDetectionValidatesEncodedImages") {
         let source=cmsSource("www.fengchemh.com");let work=source.baseURL.appendingPathComponent("comic/hero");let first=source.baseURL.appendingPathComponent("chapter/one.html");let last=source.baseURL.appendingPathComponent("chapter/two.html");let encrypted=URL(string:"https://img1.baipiaoguai.org/book/content/1.bin")!;let direct=URL(string:"https://images.test/2.webp")!;let vector=try cmsImageVector()

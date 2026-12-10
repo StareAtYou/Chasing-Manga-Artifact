@@ -14,12 +14,10 @@ private func mcAdapter(_ source: Source) throws -> any SourceAdapter {
 public let mcCMSChecks: [Check] = [
     Check("McCMSSourceTests.registrationPreservesExistingSourceIdentity") {
         let all = BuiltinSources.candidates()
-        try expect(all.count == 14,"Append three sources without replacing existing entries")
-        for (index, source) in all.enumerated() { try expect(source.id.rawValue.uuidString.hasSuffix(String(format:"%012d",100+index)),"Persisted source identity must retain its index") }
+        try expect(Set(all.map(\.id)).count == all.count, "Available sources retain distinct identities")
+        try expect(all.first { $0.baseURL.host == "www.haokantxt.com" }?.id.rawValue.uuidString.hasSuffix("000000000112") == true, "Removing earlier sources never renumbers later persisted identities")
         try expect(all.filter{$0.baseURL.host == "www.duokanmh.com"}.count == 1,"Do not duplicate Duokan")
-        let unavailable = all.first{$0.baseURL.host == "www.gugu5.com"}!
-        try expect(unavailable.capabilities.isEmpty && unavailable.binding == nil && !unavailable.enabled && unavailable.name.contains("暂不可用"),"Unvalidated Gugu must be visibly unavailable")
-        try expect(BuiltinSources.candidateAdapter(for: unavailable) == nil,"Do not fabricate a Gugu reader")
+        try expect(!all.contains { ["www.gugu5.com", "www.77hh.net"].contains($0.baseURL.host ?? "") }, "Retired builtins are absent from new installations")
     }
 ] + ["www.77hh.net", "www.haokantxt.com"].flatMap { host in [
     Check("McCMSSourceTests.\(host).catalogDetailsCompleteChaptersAndImages") {

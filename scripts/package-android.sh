@@ -11,5 +11,5 @@ printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
 apk=app/build/outputs/apk/release/app-release.apk
 "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
 mkdir -p ../Deliverables
-cp "$apk" ../Deliverables/ChasingManga-0.4.0-Android.apk
-(cd ../Deliverables && shasum -a 256 ChasingManga-0.4.0-Android.apk > ChasingManga-0.4.0-Android.apk.sha256)
+cp "$apk" ../Deliverables/ChasingManga-0.4.1-Android.apk
+(cd ../Deliverables && shasum -a 256 ChasingManga-0.4.1-Android.apk > ChasingManga-0.4.1-Android.apk.sha256)

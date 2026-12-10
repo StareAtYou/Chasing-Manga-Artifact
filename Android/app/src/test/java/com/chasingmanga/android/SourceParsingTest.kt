@@ -12,15 +12,25 @@ class SourceParsingTest {
         }
 
     private fun source(fengche: Boolean) =
-        SourceEngine.builtinSources().first {
-            it.kind == if (fengche) "fengche-cms" else "duokan-cms"
-        }
+        if (fengche)
+            MangaSource("historical-fengche", "风车漫画", "https://www.fengchemh.com/", "fengche-cms")
+        else SourceEngine.builtinSources().first { it.kind == "duokan-cms" }
 
     private fun chapter(fengche: Boolean): MangaChapter {
         val s = source(fengche)
         val work = if (fengche) "comic/hero" else "manhua/hero"
         val path = if (fengche) "chapter/one.html" else "manhua/hero/1.html"
         return MangaChapter("${s.id}|${s.baseUrl}$work", "${s.baseUrl}$path", "第1话", 0)
+    }
+
+    @Test
+    fun duokanMhpicRequiresChapterRefererDespiteStaleNoReferrerFlag() {
+        val pages =
+            SourceParsing.cmsPages(source(false), chapter(false), fixture("duokan-cms-mhpic.html"))
+        assertEquals(
+            listOf(chapter(false).url, chapter(false).url, null, null),
+            pages.map { it.referer },
+        )
     }
 
     @Test
@@ -149,12 +159,20 @@ class SourceParsingTest {
     }
 
     @Test
-    fun builtinIdsMatchIosAndGuguStaysDisabled() {
+    fun builtinIdsMatchIosAndRetiredSourcesAreAbsent() {
         val values = SourceEngine.builtinSources()
-        assertEquals(14, values.size)
-        assertEquals("00000000-0000-0000-0000-000000000100", values.first().id)
-        assertFalse(values.last().enabled)
-        assertEquals(13, values.count { it.enabled })
+        val activeIds = (101..109).toList() + 112
+        assertEquals(
+            activeIds.map { "00000000-0000-0000-0000-" + it.toString().padStart(12, '0') },
+            values.map { it.id },
+        )
+        assertEquals(10, values.size)
+        assertTrue(values.all { it.enabled })
+        assertFalse(
+            values.any {
+                it.kind in setOf("manhuazhan-reader", "fengche-cms", "77-mccms", "unavailable")
+            }
+        )
     }
 
     @Test

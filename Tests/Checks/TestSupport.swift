@@ -1,6 +1,8 @@
 import Foundation
 import MangaCore
 public enum Samples {
+    // Historical parser fixtures remain useful after this builtin is retired.
+    public static let legacyManhuazhan = Source(id: SourceID(rawValue: UUID(uuidString: "00000000-0000-0000-0000-000000000100")!), name: "漫画站", baseURL: URL(string: "https://www.manhuazhan.com/")!)
     public static let sourceA = Source(id: SourceID(rawValue: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!), name: "Source A", baseURL: URL(string: "https://a.test/")!)
     public static let sourceB = Source(id: SourceID(rawValue: UUID(uuidString: "00000000-0000-0000-0000-000000000002")!), name: "Source B", baseURL: URL(string: "https://b.test/")!)
     public static func work(_ source: Source = sourceA, externalID: String = "42") -> SourceWork {

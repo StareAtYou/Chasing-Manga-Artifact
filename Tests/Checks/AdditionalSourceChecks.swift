@@ -12,9 +12,9 @@ private let xkcdJSON = #"{"num":405,"safe_title":"Journal","title":"Journal","im
 public let additionalSourceChecks: [Check] = [
     Check("AdditionalSourceTests.expansionPreservesExistingSourceIdentities") {
         let sources=BuiltinSources.candidates()
-        try expect(sources.count == 14 && Set(sources.map(\.id)).count == sources.count,"All added sources have distinct stable IDs")
-        for index in 0..<6 {
-            try expect(sources[index].id.rawValue == UUID(uuidString:"00000000-0000-0000-0000-00000000010\(index)"),"Source expansion preserves persisted original identities")
+        try expect(Set(sources.map(\.id)).count == sources.count,"All active sources have distinct stable IDs")
+        for (host, index) in [("www.guazimanhua.com", 1), ("www.dm5.com", 2), ("mangadex.org", 3), ("xkcd.com", 4), ("baozimh.org", 5)] {
+            try expect(sources.first { $0.baseURL.host == host }?.id.rawValue == UUID(uuidString:"00000000-0000-0000-0000-00000000010\(index)"),"Source expansion preserves persisted original identities")
         }
     },
     Check("AdditionalSourceTests.mangaDexDetailsAndCredits") {

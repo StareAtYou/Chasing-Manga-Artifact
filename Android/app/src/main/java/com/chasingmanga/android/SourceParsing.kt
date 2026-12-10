@@ -287,7 +287,14 @@ internal object SourceParsing {
                 image = parsed.newBuilder().scheme("https").build().toString()
             MangaPage(
                 image,
-                if (encoding == null && !p.optBoolean("no_referrer")) chapter.url else null,
+                if (
+                    encoding == null &&
+                        (!p.optBoolean("no_referrer") ||
+                            (!fengche &&
+                                (parsed.host == "mhpic.net" || parsed.host.endsWith(".mhpic.net"))))
+                )
+                    chapter.url
+                else null,
                 encoding,
             )
         }

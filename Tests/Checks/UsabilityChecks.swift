@@ -96,19 +96,19 @@ public let usabilityChecks: [Check] = [
         await app.updateScheduler.stop()
     },
     Check("UsabilityTests.siteListingsExcludeNavigationAndCoverSuffix") {
-        let dm = BuiltinSources.candidates()[2]
+        let dm = BuiltinSources.candidates().first { $0.baseURL.host == "www.dm5.com" }!
         let html = "<nav><a href='/manhua-new/'>更新</a><a href='/manhua-rank/'>排行</a><a href='/manhua-riman/'>日漫</a></nav><div class='mh-item'><p class='mh-cover' style='background-image: url(https://covers.test/c.jpg)'></p><h2><a title='真实漫画' href='/manhua-demo/'>真实漫画</a></h2></div>"
         let works = try await DM5Adapter().browse(context: ParserContext(source: dm, client: FixtureHTTPClient([dm.baseURL.absoluteString: textResponse(html, dm.baseURL)])))
         try expect(works.map(\.title) == ["真实漫画"] && works.first?.coverURL?.host == "covers.test", "Navigation is not a comic, CSS cover belongs to its containing card")
-        let guazi = BuiltinSources.candidates()[1]
+        let guazi = BuiltinSources.candidates().first { $0.baseURL.host == "www.guazimanhua.com" }!
         let page = "<a href='/comic.php?id=7'><img alt='漫画甲漫画封面' src='/cover.jpg'></a><a href='/comic.php?id=7'><h2>漫画甲</h2></a>"
         let found = try await GuaziAdapter().browse(context: ParserContext(source: guazi, client: FixtureHTTPClient([guazi.baseURL.absoluteString: textResponse(page, guazi.baseURL)])))
         try expect(found.first?.title == "漫画甲", "Cover accessibility suffix does not become the comic title")
     },
     Check("UsabilityTests.browsingRetainsRealSiteCovers") {
         for (adapter, source, html) in [
-            (ManhuazhanAdapter() as any SourceAdapter, BuiltinSources.candidates()[0], "<a href='/comic/7' title='漫画'><img data-original='/cover.jpg'></a>"),
-            (DM5Adapter() as any SourceAdapter, BuiltinSources.candidates()[2], "<a href='/manhua-demo/' title='漫画'><img src='/cover.jpg'></a>")
+            (ManhuazhanAdapter() as any SourceAdapter, Samples.legacyManhuazhan, "<a href='/comic/7' title='漫画'><img data-original='/cover.jpg'></a>"),
+            (DM5Adapter() as any SourceAdapter, BuiltinSources.candidates().first { $0.baseURL.host == "www.dm5.com" }!, "<a href='/manhua-demo/' title='漫画'><img src='/cover.jpg'></a>")
         ] {
             let found = try await adapter.browse(context: ParserContext(source: source, client: FixtureHTTPClient([source.baseURL.absoluteString: textResponse(html, source.baseURL)])))
             try expect(found.first?.coverURL?.path == "/cover.jpg", "\(source.name) discovery keeps the actual cover image")
@@ -216,11 +216,11 @@ public let usabilityChecks: [Check] = [
         try expect(remaining.map(\.id) == [new[1].id], "Read badge clears without resetting baseline or rediscovering old updates")
     },
     Check("UsabilityTests.siteMetadataSelectors") {
-        let guazi = BuiltinSources.candidates()[1]; let guaziURL = guazi.baseURL.appendingPathComponent("comic.php?id=7")
+        let guazi = BuiltinSources.candidates().first { $0.baseURL.host == "www.guazimanhua.com" }!; let guaziURL = guazi.baseURL.appendingPathComponent("comic.php?id=7")
         let g = "<h1 id='cinema-title'>作品甲</h1><img class='cinema-cover' src='/cover.jpg'><div class='cinema-strip'><a href='/author.php?name=a'>作者甲</a></div><p class='mobile-comic-desc'>简介甲</p>"
         let work = try await GuaziAdapter().details(url: guaziURL, context: ParserContext(source: guazi, client: FixtureHTTPClient([guaziURL.absoluteString: textResponse(g, guaziURL)])))
         try expect(work.author == "作者甲" && work.coverURL != nil && work.summary == "简介甲", "Guazi real page shape retains metadata")
-        let manhua = BuiltinSources.candidates()[0]; let url = manhua.baseURL.appendingPathComponent("comic/7")
+        let manhua = Samples.legacyManhuazhan; let url = manhua.baseURL.appendingPathComponent("comic/7")
         let m = "<h1>作品乙</h1><div class='d-vod-pic'><img src='/cover.jpg'></div><div class='d-vod-type'><p><span>作者：</span>作者乙</p></div><div class='d-des'>简介乙</div>"
         let other = try await ManhuazhanAdapter().details(url: url, context: ParserContext(source: manhua, client: FixtureHTTPClient([url.absoluteString: textResponse(m, url)])))
         try expect(other.author == "作者乙" && other.summary == "简介乙", "Manhuazhan real page shape retains metadata")
@@ -253,11 +253,24 @@ public let usabilityChecks: [Check] = [
         try expect(task.state == .completed, "Fresh download completes")
         try expect(await counter.count == 0, "Fresh chapter does not resolve every signed page twice")
     },
+    Check("UsabilityTests.retiredSourcesStayHiddenWhileOfflineSourceNamesSurvive") {
+        let root = try Samples.temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(databaseURL: root.appendingPathComponent("library.sqlite"))
+        let retired = Source(id: SourceID(rawValue: UUID(uuidString: "00000000-0000-0000-0000-000000000113")!), name: "原古古名称", baseURL: URL(string: "https://www.gugu5.com/")!)
+        try await store.save(source: retired)
+        let app = try await MainActor.run { try AppContainer(root: root, client: StartupCatalogClient(), transfer: FixtureTransfer(data: try generatedPNG())) }
+        await app.start(registerBuiltins: false)
+        let name = await app.sourceName(retired.id)
+        let visible = await app.sourceList
+        let searchable = await app.discoverySearchSources
+        try expect(name == retired.name && visible.isEmpty && searchable.isEmpty, "Keep offline attribution while hiding retired sources from management and search")
+        await app.updateScheduler.stop()
+    },
     Check("UsabilityTests.sourceExpansionKeepsCustomOriginsAndDeletion") {
         for removed in [false,true] {
             let root=try Samples.temporaryDirectory();defer {try? FileManager.default.removeItem(at:root)}
             let app=try await MainActor.run {try AppContainer(root:root,client:StartupCatalogClient(),transfer:FixtureTransfer(data:try generatedPNG()))}
-            let builtin=BuiltinSources.candidates()[6]
+            let builtin=BuiltinSources.candidates().first { $0.baseURL.host == "www.mangabz.com" }!
             let custom=Source(name:"用户自定义名",baseURL:builtin.baseURL,enabled:false)
             try await app.store.save(source:custom)
             if removed {try await app.store.remove(sourceID:custom.id)}
@@ -275,11 +288,11 @@ public let usabilityChecks: [Check] = [
         await app.start()
         let sources = try await app.store.sources()
         try expect(sources.first { $0.name == "瓜子漫画" }?.capabilities.contains(.search) == true, "Fresh launch probes real catalog responses instead of leaving search disabled")
-        try expect(sources.first { $0.name == "漫画站" }?.capabilities.contains(.search) == false, "Challenge does not become searchable")
+        try expect(!sources.contains { $0.name == "漫画站" }, "Retired sources are absent from fresh installs")
         await app.updateScheduler.stop()
     },
     Check("UsabilityTests.longDM5CanBindWithinProbeBudget") {
-        let client = try LongDM5Client(); let source = BuiltinSources.candidates()[2]
+        let client = try LongDM5Client(); let source = BuiltinSources.candidates().first { $0.baseURL.host == "www.dm5.com" }!
         let report = await SourceDetector(registry: ParserRegistry(adapters: [DM5Adapter()]), client: client, verifier: ImageVerifier()).detect(source: source, samples: [source.baseURL.appendingPathComponent("manhua-demo/")])
         try expect(report.binding?.parserID == "dm5-reader" && report.candidates.first?.previewResources.count == 4, "Long chapters must sample first and last real pages without exhausting the probe budget")
         try expect(await client.count <= 30, "Probe remains bounded")

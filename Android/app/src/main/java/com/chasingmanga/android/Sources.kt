@@ -264,11 +264,11 @@ private constructor(
             .toString()
 
     private fun check(source: MangaSource) {
-        check(source.enabled) { "此来源已停用" }
+        check(source.enabled && !BuiltinSourcePolicy.isRetired(source)) { "此来源已停用" }
         val parsed = source.baseUrl.toHttpUrlOrNull() ?: error("来源地址无效")
         require(parsed.username.isEmpty() && parsed.password.isEmpty()) { "来源地址无效" }
         val kind = source.kind
-        val builtin = builtins.firstOrNull { it.kind == kind && kind != "unavailable" }
+        val builtin = adapterSources().firstOrNull { it.kind == kind && kind != "unavailable" }
         if (builtin != null) {
             val allowed =
                 when (kind) {
@@ -367,7 +367,9 @@ private constructor(
     suspend fun detect(source: MangaSource, sampleUrl: String): String {
         SourceParsing.requireScope(sampleUrl, source)
         val known =
-            builtins.firstOrNull { it.baseUrl.toHttpUrl().host == source.baseUrl.toHttpUrl().host }
+            adapterSources().firstOrNull {
+                it.baseUrl.toHttpUrl().host == source.baseUrl.toHttpUrl().host
+            }
         val kind =
             if (known != null) {
                 check(known.enabled) { "此来源暂不可用" }
@@ -415,7 +417,11 @@ private constructor(
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         internal val jsonKinds = setOf("mangadex-api", "xkcd-json", "json-declared-v1")
 
-        fun builtinSources(): List<MangaSource> {
+        fun builtinSources(): List<MangaSource> =
+            adapterSources().filterNot(BuiltinSourcePolicy::isRetired)
+
+        // Adapter formats survive removal of a default source, including explicit custom records.
+        internal fun adapterSources(): List<MangaSource> {
             val names =
                 listOf(
                     "漫画站",

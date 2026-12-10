@@ -13,7 +13,22 @@ class SourceEngineTest {
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=="
             )
 
-    private fun source(kind: String) = SourceEngine.builtinSources().first { it.kind == kind }
+    private fun source(kind: String) =
+        SourceEngine.builtinSources().firstOrNull { it.kind == kind }
+            ?: MangaSource(
+                "historical-$kind",
+                kind,
+                "https://" +
+                    when (kind) {
+                        "77-mccms" -> "www.77hh.net"
+                        "manhuazhan-reader" -> "www.manhuazhan.com"
+                        "fengche-cms" -> "www.fengchemh.com"
+                        else -> error("Missing source $kind")
+                    } +
+                    "/",
+                kind,
+                custom = true,
+            )
 
     private fun fixture(name: String) =
         javaClass.classLoader!!.getResourceAsStream("sources/$name")!!.bufferedReader().use {
@@ -54,6 +69,30 @@ class SourceEngineTest {
         assertArrayEquals(png, engine.imageBytes(s, pages.first()))
         return chapters
     }
+
+    @Test
+    fun retiredDefaultRegistryRemainsAvailableOnlyForExplicitCustomRecords() =
+        runBlocking<Unit> {
+            val retired = SourceEngine.adapterSources().first { it.kind == "manhuazhan-reader" }
+            assertFalse(SourceEngine.builtinSources().any { it.kind == retired.kind })
+            val work = retired.baseUrl + "comic/8/"
+            val chapter = retired.baseUrl + "chapter/8-10.html"
+            val values =
+                mapOf(
+                    retired.baseUrl to "<a href='$work' title='测试漫画'></a>",
+                    work to "<h1>测试漫画</h1><a href='$chapter'>第1话</a>",
+                    chapter to
+                        "<div id='ChapterContent'><img src='https://images.test/1.png'></div>",
+                )
+            val e = engine(values)
+            assertThrows(IllegalStateException::class.java) { runBlocking { e.browse(retired) } }
+            val custom = retired.copy(id = "user-custom", custom = true)
+            assertEquals(1, e.browse(custom).size)
+            assertEquals("manhuazhan-reader", e.detect(custom.copy(kind = "unknown"), work))
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { e.browse(custom.copy(baseUrl = "https://unrelated.test/")) }
+            }
+        }
 
     @Test
     fun guaziParsesRealSelectorsReversesDirectoryAndCollectsReaderPagination() =
@@ -119,6 +158,49 @@ class SourceEngineTest {
                     )
                 assertReadable(e, s, work)
             }
+        }
+
+    @Test
+    fun dm5ThumbnailDirectoryKeepsAscendingOrderAndMarksLockedChapters() =
+        runBlocking<Unit> {
+            val s = source("dm5-reader")
+            val work = MangaWork(s.id, s.baseUrl + "manhua-yidengjiading/", "一等家丁")
+            val detail =
+                """
+            <div id='chapterlistload'><ul id='detail-list-select-1' class='view-detail-list'>
+            <li><a href='/m1176377/'><div class='info'><p class='title'>第1回 <span>（54P）</span></p><p class='tip'>2021-08-23</p></div></a></li>
+            <li><a href='/m1415454/'><div class='info'><p class='title'>第390回 <span>（25P）</span></p><p class='tip'>2023-06-10</p><span class='detail-lock'></span></div></a></li>
+            </ul></div>
+        """
+                    .trimIndent()
+            val chapters = engine(mapOf(work.url to detail)).chapters(s, work)
+            assertEquals(listOf("第1回", "第390回"), chapters.map { it.title })
+            assertEquals(listOf("available", "paid"), chapters.map { it.access })
+            assertEquals(s.baseUrl + "m1176377/", chapters.first().url)
+        }
+
+    @Test
+    fun dm5CompactDirectoryRemainsOldestFirstAndPaywallStopsBeforeImageRequests() =
+        runBlocking<Unit> {
+            val s = source("dm5-reader")
+            val work = MangaWork(s.id, s.baseUrl + "manhua-test/", "测试漫画")
+            val first = s.baseUrl + "m195802/"
+            val last = s.baseUrl + "m201078/"
+            val requests = mutableListOf<SourceRequest>()
+            val e =
+                engine(
+                    mapOf(
+                        work.url to
+                            "<ul id='detail-list-select-1' class='view-win-list'><li><a href='$last'>第4话 <span>（29P）</span></a></li><li><a href='$first'>第1话 <span>（39P）</span></a></li></ul>",
+                        last to "<div class='view-pay'><p>购买此章节</p></div>",
+                    ),
+                    requests = requests,
+                )
+            val chapters = e.chapters(s, work)
+            assertEquals(listOf("第1话", "第4话"), chapters.map { it.title })
+            val error = runCatching { e.pages(s, chapters.last()) }.exceptionOrNull()
+            assertTrue(error?.message.orEmpty().contains("付费或受限章节"))
+            assertEquals(listOf(work.url, last), requests.map { it.url })
         }
 
     @Test

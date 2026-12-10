@@ -7,7 +7,7 @@ private let recommendationHome = """
 <section><p class='list-con-title'>最新更新</p><a href='/3bz/' title='更新丙'></a></section>
 """
 private func recommendationFixture(_ root:URL,client:(any HTTPClient)?=nil) async throws -> (SourceService,LibraryStore,Source) {
-    var source=BuiltinSources.candidates()[6];source.binding=ParserBinding(parserID:"mangabz-reader")
+    var source=BuiltinSources.candidates().first { $0.baseURL.host == "www.mangabz.com" }!;source.binding=ParserBinding(parserID:"mangabz-reader")
     let store=try LibraryStore(databaseURL:root.appendingPathComponent("library.sqlite"));try await store.save(source:source)
     let service=SourceService(store:store,registry:ParserRegistry(adapters:[MangaBZAdapter()]),client:client ?? FixtureHTTPClient([source.baseURL.absoluteString:textResponse(recommendationHome,source.baseURL)]),verifier:ImageVerifier())
     return (service,store,source)
@@ -44,7 +44,7 @@ private struct ReadOnlyRecommendationAdapter:SourceAdapter {
 public let catalogRecommendationChecks:[Check] = [
     Check("CatalogRecommendationTests.navigationAndStatusNeverBecomeGenres") {
         let root = try Samples.temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
-        let source = BuiltinSources.candidates()[6]
+        let source = BuiltinSources.candidates().first { $0.baseURL.host == "www.mangabz.com" }!
         let noise = ["下一頁", "上一页", "首页", "末页", "2", "10", "连载中", "完结", "更新时间", "Next Page", "查看更多", "+", ">"]
         let html = recommendationHome + noise.enumerated().map { "<a href='/manga-list-0-0-\($0.offset)/'>\($0.element)</a>" }.joined() + "<a href='/genre/strange-tales'>怪谈</a><a href='/manga-list-31-0-10/'>热血</a><a rel='next' href='/genre/adventure?page=2'>冒险</a><a href='/genre/hot'>热门漫画</a>"
         let (service, _, saved) = try await recommendationFixture(root, client: FixtureHTTPClient([source.baseURL.absoluteString: textResponse(html, source.baseURL)]))
@@ -74,7 +74,7 @@ public let catalogRecommendationChecks:[Check] = [
     },
     Check("CatalogRecommendationTests.rejectsSameSourceCategoryAndPageRedirects") {
         let root = try Samples.temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
-        let source = BuiltinSources.candidates()[6]
+        let source = BuiltinSources.candidates().first { $0.baseURL.host == "www.mangabz.com" }!
         let category = source.baseURL.appendingPathComponent("manga-list-31-0-0/")
         let wrong = source.baseURL.appendingPathComponent("manga-list-26-0-0/")
         let html = "<a href='/1bz/' title='分类甲'></a>"
@@ -105,7 +105,7 @@ public let catalogRecommendationChecks:[Check] = [
     },
     Check("CatalogRecommendationTests.categoryPaginationAndUntrustedURLRejection") {
         let root=try Samples.temporaryDirectory();defer {try? FileManager.default.removeItem(at:root)}
-        let source=BuiltinSources.candidates()[6];let first=source.baseURL.appendingPathComponent("manga-list-31-0-0/");let next=source.baseURL.appendingPathComponent("manga-list-31-0-0-p2/")
+        let source=BuiltinSources.candidates().first { $0.baseURL.host == "www.mangabz.com" }!;let first=source.baseURL.appendingPathComponent("manga-list-31-0-0/");let next=source.baseURL.appendingPathComponent("manga-list-31-0-0-p2/")
         let client=FixtureHTTPClient([source.baseURL.absoluteString:textResponse(recommendationHome,source.baseURL),first.absoluteString:textResponse("<a href='/1bz/' title='分类甲'></a><a rel='next' href='/manga-list-31-0-0-p2/'>下一頁</a>",first),next.absoluteString:textResponse("<a href='/4bz/' title='分类丁'></a><a rel='next' href='https://bad.invalid/page/3'>下一页</a>",next)])
         let (service,_,saved)=try await recommendationFixture(root,client:client)
         let snapshot=try await service.recommendations(sourceID:saved.id)
@@ -128,7 +128,7 @@ public let catalogRecommendationChecks:[Check] = [
         try expect(saved==nil,"Stale source response cannot update the persistent cache")
     },
     Check("CatalogRecommendationTests.mangaDexGenreUsesActualPopularityOrder") {
-        let source=BuiltinSources.candidates()[3];let context=ParserContext(source:source,client:DexRecommendationClient())
+        let source=BuiltinSources.candidates().first { $0.baseURL.host == "mangadex.org" }!;let context=ParserContext(source:source,client:DexRecommendationClient())
         let result=try await MangaDexAdapter().recommendations(context:context)
         let genres=result.channels.filter{$0.kind == .genre}
         try expect(genres.map(\.genre)==["冒险"],"MangaDex genre taxonomy excludes unrelated format tags")
@@ -150,7 +150,7 @@ public let catalogRecommendationChecks:[Check] = [
     },
     Check("CatalogRecommendationTests.latestOnlyNeverBecomesPopular") {
         let root=try Samples.temporaryDirectory();defer {try? FileManager.default.removeItem(at:root)}
-        let source=BuiltinSources.candidates()[6]
+        let source=BuiltinSources.candidates().first { $0.baseURL.host == "www.mangabz.com" }!
         let client=FixtureHTTPClient([source.baseURL.absoluteString:textResponse("<section><p class='list-con-title'>最新更新</p><a href='/3bz/' title='更新丙'></a></section>",source.baseURL)])
         let (service,_,saved)=try await recommendationFixture(root,client:client)
         let result=try await service.recommendations(sourceID:saved.id)

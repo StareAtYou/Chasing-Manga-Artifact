@@ -135,8 +135,9 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
             source.id.isNotBlank() &&
                 (source.baseUrl.startsWith("https://") || source.baseUrl.startsWith("http://"))
         )
-        _sources.value = _sources.value.filterNot { it.id == source.id } + source
-        if (!source.enabled) pauseSourceLocked(source.id)
+        val stored = BuiltinSourcePolicy.migrate(listOf(source)).single()
+        _sources.value = _sources.value.filterNot { it.id == stored.id } + stored
+        if (!stored.enabled) pauseSourceLocked(stored.id)
         persist()
     }
 
@@ -811,6 +812,13 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
             }
         }
         if (_sources.value.isEmpty()) _sources.value = engine.builtins
+        _sources.value = BuiltinSourcePolicy.migrate(_sources.value)
+        val retiredIDs = _sources.value.filter(BuiltinSourcePolicy::isRetired).map { it.id }.toSet()
+        _downloads.value = _downloads.value.map { task ->
+            if (task.work.sourceId in retiredIDs && task.state in setOf("queued", "running"))
+                task.copy(state = "paused", error = "来源已停用或删除")
+            else task
+        }
         trimCacheLocked()
         _downloads.value.forEach { task ->
             runCatching {

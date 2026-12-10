@@ -24,6 +24,7 @@ public enum AppSection: String, CaseIterable, Identifiable {
     public var library: [Work] = []
     public var catalog: [SourceWork] = []
     public var sourceList: [Source] = []
+    public var sourceNames: [SourceID: String] = [:]
     public var downloadList: [DownloadTask] = []
     public var showDownloads = false
     public var downloadWorkID: WorkID?
@@ -128,6 +129,7 @@ public enum AppSection: String, CaseIterable, Identifiable {
         } catch is CancellationError { } catch { catalogErrors[id] = ["browse": (error as? MangaError) ?? .networkUnavailable] }
     }
     public func refresh() async throws {
+        sourceNames = Dictionary(uniqueKeysWithValues: try await store.records(kind: "source", as: Source.self).map { ($0.id, $0.name) })
         library = try await store.library(); catalog = try await store.allSourceWorks(); sourceList = try await store.sources()
         downloadList = try await downloads.tasks(); updateList = try await updates.observations(); history = try await store.history(); settings = try await store.settings()
         var titles: [ChapterID: String] = [:]; for progress in history { titles[progress.chapterID] = try await store.chapter(id: progress.chapterID)?.title }
@@ -164,7 +166,7 @@ public enum AppSection: String, CaseIterable, Identifiable {
         path.append(.work(grouped.id)); try await refresh()
     }
     public func addToShelf(_ workID: WorkID, sourceWorkID: SourceWorkID) async { await perform { try await store.setPreferredSource(sourceWorkID, for: workID); try await store.setOnShelf(true, workID: workID); try await updates.setFollowed(true, sourceWorkID: sourceWorkID); _ = await updates.check(sourceWorkIDs: [sourceWorkID]); try await refresh() } }
-    public func sourceName(_ id: SourceID) -> String { sourceList.first { $0.id == id }?.name ?? "已删除的来源" }
+    public func sourceName(_ id: SourceID) -> String { sourceList.first { $0.id == id }?.name ?? sourceNames[id] ?? "已删除的来源" }
     public func searchDiscovery(_ query: String) {
         searchFor(query, sourceIDs: discoverySearchScope.sourceIDs(in: sourceList))
     }

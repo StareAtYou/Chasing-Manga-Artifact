@@ -167,7 +167,9 @@ public struct CMSMangaAdapter: SourceAdapter {
             }
             guard let image = imageURL(value, relativeTo: chapter.url) else { throw MangaError.parseMismatch("正文包含无效图片地址") }
             let url = image
-            let request = ResourceRequest(url: url, referer: encoding == nil && payload["no_referrer"] as? Bool != true ? chapter.url : nil, headers: ["User-Agent":"Mozilla/5.0"], imageEncoding: encoding)
+            // This CDN now requires the public chapter referer despite stale no_referrer metadata.
+            let requiresChapterReferer = site == .duokan && (url.host == "mhpic.net" || url.host?.hasSuffix(".mhpic.net") == true)
+            let request = ResourceRequest(url: url, referer: encoding == nil && (payload["no_referrer"] as? Bool != true || requiresChapterReferer) ? chapter.url : nil, headers: ["User-Agent":"Mozilla/5.0"], imageEncoding: encoding)
             return PageResource(id: PageID(chapterID: chapter.id, externalID: String(index + 1)), ordinal: index, request: request)
         }
     }

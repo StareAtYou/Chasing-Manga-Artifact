@@ -2,7 +2,30 @@ import Foundation
 
 public actor LibraryStore {
     private let db: SQLiteConnection
-    public init(databaseURL: URL) throws { db = try SQLiteConnection(url: databaseURL); try Schema.migrate(db) }
+    public init(databaseURL: URL) throws {
+        let connection = try SQLiteConnection(url: databaseURL)
+        try Schema.migrate(connection)
+        try Self.retireUnavailableBuiltins(in: connection)
+        db = connection
+    }
+
+    private static func retireUnavailableBuiltins(in db: SQLiteConnection) throws {
+        try db.transaction {
+            let sources = try db.rows("SELECT body FROM records WHERE kind='source'").map { try JSONDecoder().decode(Source.self, from: $0) }
+            let retired = sources.filter(BuiltinSources.isRetired)
+            guard !retired.isEmpty else { return }
+            for var source in retired where !source.removed {
+                source.removed = true; source.enabled = false; source.revision += 1; source.binding = nil
+                _ = try db.rows("UPDATE records SET body=? WHERE kind='source' AND id=?", [.blob(try JSONEncoder().encode(source)), .text(source.id.key)])
+            }
+            let retiredIDs = Set(retired.map(\.id))
+            let tasks = try db.rows("SELECT body FROM records WHERE kind='download'").map { try JSONDecoder().decode(DownloadTask.self, from: $0) }
+            for var task in tasks where retiredIDs.contains(task.chapter.id.sourceWorkID.sourceID) && [.queued, .running].contains(task.state) {
+                task.state = .paused; task.error = .unsupported("来源已停用或删除"); task.generation = UUID(); task.updatedAt = Date()
+                _ = try db.rows("UPDATE records SET body=? WHERE kind='download' AND id=?", [.blob(try JSONEncoder().encode(task)), .text(task.id.uuidString)])
+            }
+        }
+    }
 
     public func saveRecord<T: Encodable>(kind: String, key: String, parent: String? = nil, value: T) throws {
         let data = try JSONEncoder().encode(value)

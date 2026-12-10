@@ -1,6 +1,57 @@
 import Foundation
 import MangaCore
 public let libraryStoreChecks: [Check] = [
+    Check("LibraryStoreTests.retiredBuiltinsPreserveOfflineLibraryOnReopen") {
+        let dir = try Samples.temporaryDirectory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("library.sqlite")
+        let old = try LibraryStore(databaseURL: url)
+        let source = Source(id: SourceID(rawValue: UUID(uuidString: "00000000-0000-0000-0000-000000000111")!), name: "原来源名称", baseURL: URL(string: "https://www.77hh.net/")!, capabilities: .readable)
+        try await old.save(source: source)
+        let work = Samples.work(source); let chapter = Samples.chapter(work); let pages = Samples.pages(chapter)
+        try await old.save(sourceWork: work, chapters: [chapter])
+        let book = try await old.createWork(from: work.id)
+        try await old.save(progress: ReadingProgress(chapterID: chapter.id, pageID: pages[1].id, fraction: 0.75))
+        var download = DownloadTask(chapter: chapter, pages: pages, sourceSnapshot: source); download.state = .completed; download.completedPages = pages.count
+        try await old.saveRecord(kind: "download", key: download.id.uuidString, value: download)
+        let queued = DownloadTask(chapter: chapter, pages: pages, sourceSnapshot: source)
+        try await old.saveRecord(kind: "download", key: queued.id.uuidString, value: queued)
+        let offline = dir.appendingPathComponent("offline.image"); try Data([1, 2, 3]).write(to: offline)
+        let reopened = try LibraryStore(databaseURL: url)
+        let active = try await reopened.sources(); let archived = try await reopened.source(id: source.id)
+        try expect(!active.contains { $0.id == source.id }, "Retired builtins disappear from active source management")
+        try expect(archived?.removed == true && archived?.enabled == false && archived?.name == source.name, "Keep a disabled tombstone and source name")
+        try expect(try await reopened.sourceWorks(for: book.id).map(\.id) == [work.id], "Preserve shelf associations")
+        try expect(try await reopened.progress(for: work.id)?.fraction == 0.75, "Preserve reading progress")
+        try expect(try await reopened.chapters(for: work.id).count == 1, "Preserve chapter directory")
+        try expect(try await reopened.downloadTask(id: download.id)?.state == .completed && Data(contentsOf: offline) == Data([1, 2, 3]), "Preserve completed downloads and offline bytes")
+        let paused = try await reopened.downloadTask(id: queued.id)
+        try expect(paused?.state == .paused && paused?.error == .unsupported("来源已停用或删除") && paused?.pages.map(\.id) == pages.map(\.id), "Pause pending transfers while preserving their resolved pages")
+        let again = try LibraryStore(databaseURL: url)
+        try expect(try await again.downloadTask(id: queued.id)?.generation == paused?.generation, "Repeated migration does not mutate paused transfer generations")
+        try expect(try await again.source(id: source.id)?.revision == archived?.revision, "Retirement is idempotent")
+    },
+    Check("LibraryStoreTests.retirementPreservesCustomURLsAndNewInstallIdentities") {
+        let candidates = BuiltinSources.candidates()
+        let activeSuffixes = candidates.map { String($0.id.rawValue.uuidString.suffix(3)) }
+        try expect(activeSuffixes == ["101", "102", "103", "104", "105", "106", "107", "108", "109", "112"], "Retire only the four confirmed unavailable sources without renumbering")
+        try expect(candidates.last?.id.rawValue.uuidString.hasSuffix("000000000112") == true, "Filtering preserves IDs after a removed source")
+        let dir = try Samples.temporaryDirectory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("library.sqlite"); let store = try LibraryStore(databaseURL: url)
+        let edited = Source(id: SourceID(rawValue: UUID(uuidString: "00000000-0000-0000-0000-000000000111")!), name: "自定义", baseURL: URL(string: "https://custom.test/")!)
+        let custom = Source(name: "用户来源", baseURL: URL(string: "https://www.77hh.net/")!)
+        try await store.save(source: edited); try await store.save(source: custom)
+        var unavailable: [Source] = []
+        for (suffix, host) in [("100", "www.manhuazhan.com"), ("110", "www.fengchemh.com"), ("113", "www.gugu5.com")] {
+            let source = Source(id: SourceID(rawValue: UUID(uuidString: "00000000-0000-0000-0000-000000000" + suffix)!), name: host, baseURL: URL(string: "https://" + host + "/")!)
+            unavailable.append(source); try await store.save(source: source)
+        }
+        let reopened = try LibraryStore(databaseURL: url)
+        try expect(try await reopened.sources().count == 2, "Only exact builtin ID and original URL pairs are retired")
+        for original in unavailable {
+            let archived = try await reopened.source(id: original.id)
+            try expect(archived?.removed == true && archived?.enabled == false && archived?.name == original.name, "Every retired builtin retains inactive metadata")
+        }
+    },
     Check("LibraryStoreTests.reopenRetainsSourceScopedProgress") {
         let dir = try Samples.temporaryDirectory(); defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent("library.sqlite")

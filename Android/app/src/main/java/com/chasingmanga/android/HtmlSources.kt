@@ -338,7 +338,11 @@ internal class HtmlSources(private val engine: SourceEngine) {
             else ""
         val seen = mutableSetOf<String>()
         var links = d.select(selector).toList()
-        if (source.kind in listOf("guazi-html", "dm5-reader", "mangabz-reader"))
+        // DM5's thumbnail directory is oldest first; its compact directory is newest first.
+        val ascendingDm5 =
+            source.kind == "dm5-reader" &&
+                d.selectFirst("#detail-list-select-1.view-detail-list") != null
+        if (source.kind in listOf("guazi-html", "dm5-reader", "mangabz-reader") && !ascendingDm5)
             links = links.reversed()
         val result = mutableListOf<MangaChapter>()
         for (link in links) {
@@ -363,9 +367,15 @@ internal class HtmlSources(private val engine: SourceEngine) {
                 }
             if (!valid) continue
             val access =
-                if (link.hasClass("pay") || link.selectFirst(".vip,.pay") != null) "paid"
+                if (link.hasClass("pay") || link.selectFirst(".vip,.pay,.detail-lock") != null)
+                    "paid"
                 else "available"
-            result += MangaChapter(work.key, url, link.text(), result.size, access)
+            val chapterTitle =
+                if (source.kind == "dm5-reader")
+                    link.selectFirst(".info > .title")?.ownText()?.trim()
+                        ?: link.ownText().trim().ifEmpty { link.text() }
+                else link.text()
+            result += MangaChapter(work.key, url, chapterTitle, result.size, access)
         }
         return result
     }
@@ -504,7 +514,8 @@ internal class HtmlSources(private val engine: SourceEngine) {
         val d = doc(source, chapter.url)
         val html = d.outerHtml()
         require(
-            !Regex("DM5_IS_PAY\\s*=\\s*(1|true)").containsMatchIn(html) &&
+            d.selectFirst(".view-pay") == null &&
+                !Regex("DM5_IS_PAY\\s*=\\s*(1|true)").containsMatchIn(html) &&
                 SourceParsing.variable("isVip", html)?.lowercase() != "true"
         ) {
             "付费或受限章节，请在原站阅读"

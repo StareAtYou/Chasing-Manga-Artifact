@@ -44,7 +44,7 @@ fun SourcesScreen(vm: MangaViewModel) {
             contentPadding = PaddingValues(20.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            items(sources, key = { it.id }) { source ->
+            items(sources.filterNot(BuiltinSourcePolicy::isRetired), key = { it.id }) { source ->
                 Column(
                     Modifier.fillMaxWidth()
                         .background(
