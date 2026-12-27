@@ -1,9 +1,11 @@
 package com.chasingmanga.android
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.util.AtomicFile
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -57,9 +59,14 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
     private val epochs = mutableMapOf<String, Long>()
     private val jobs = mutableMapOf<String, Job>()
     private val tokens = mutableMapOf<String, String>()
-    // Three background requests leave three permits immediately available to the reader.
-    private val network = Semaphore(6)
-    private val background = Semaphore(3)
+    private val workImageSlots = mutableMapOf<String, Semaphore>()
+    // Bound transfers AND downloaded buffers, leaving two request permits for reading.
+    private val lowMemory =
+        context.getSystemService(ActivityManager::class.java)?.let {
+            it.isLowRamDevice || it.memoryClass < 192
+        } ?: true
+    private val network = Semaphore(if (lowMemory) 8 else SourceEngine.REQUEST_SLOTS)
+    private val background = Semaphore(if (lowMemory) 6 else DownloadPolicy.BACKGROUND_IMAGES)
     private val readingWaiters = AtomicInteger()
     private val updateBaseline = mutableMapOf<String, Set<String>>()
     private var serviceRequested = false
@@ -111,6 +118,9 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
         _sources.value.firstOrNull { it.id == id && it.enabled } ?: error("来源已停用或删除，请先在来源管理中启用")
 
     private fun workEpoch(key: String) = epochs[key] ?: 0L
+
+    private fun imageLimit(kind: String?) =
+        minOf(DownloadPolicy.imagesPerWork(kind), if (lowMemory) 4 else Int.MAX_VALUE)
 
     private fun rememberWorkLocked(work: MangaWork) {
         _knownWorks.value =
@@ -436,6 +446,9 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
     }
 
     private fun scheduleLocked() {
+        val activeWorks =
+            _downloads.value.filter { jobs.containsKey(it.id) }.map { it.work.key }.toSet()
+        workImageSlots.keys.retainAll(activeWorks)
         while (jobs.size < DownloadPolicy.MAX_CHAPTERS) {
             val active = _downloads.value.filter { jobs.containsKey(it.id) }
             val next =
@@ -443,7 +456,14 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
                     ?: break
             val token = UUID.randomUUID().toString()
             tokens[next.id] = token
-            val job = scope.launch(start = CoroutineStart.LAZY) { runDownload(next, token) }
+            val workSlots =
+                workImageSlots.getOrPut(next.work.key) {
+                    Semaphore(
+                        imageLimit(_sources.value.firstOrNull { it.id == next.work.sourceId }?.kind)
+                    )
+                }
+            val job =
+                scope.launch(start = CoroutineStart.LAZY) { runDownload(next, token, workSlots) }
             jobs[next.id] = job
             job.start()
         }
@@ -475,7 +495,7 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
             persist()
         }
 
-    private suspend fun runDownload(initial: DownloadEntry, token: String) {
+    private suspend fun runDownload(initial: DownloadEntry, token: String, workSlots: Semaphore) {
         try {
             updateDownload(initial.id, token) { it.copy(state = "running", error = "") }
             val source = source(initial.work.sourceId)
@@ -503,33 +523,67 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
             updateDownload(initial.id, token) {
                 it.copy(completed = manifest.entries.size, total = pages.size)
             }
-            pages.forEachIndexed { index, page ->
-                currentCoroutineContext().ensureActive()
-                if (manifest.entries.containsKey(index)) return@forEachIndexed
-                val bytes = retry {
-                    background.withPermit {
-                        while (readingWaiters.get() > 0) delay(30)
-                        network.withPermit { engine.imageBytes(source, page) }
+            val pending = pages.indices.filterNot { manifest.entries.containsKey(it) }
+            val cursor = AtomicInteger()
+            // A small worker pool avoids one coroutine/buffer per page in long chapters.
+            // coroutineScope joins all workers and cancels siblings on failure or pause.
+            coroutineScope {
+                repeat(minOf(imageLimit(source.kind), pending.size)) {
+                    launch {
+                        while (true) {
+                            ensureActive()
+                            val index = pending.getOrNull(cursor.getAndIncrement()) ?: break
+                            val page = pages[index]
+                            workSlots.withPermit {
+                                retry {
+                                    background.withPermit {
+                                        val bytes =
+                                            cachedImageBytes(initial.work, page)
+                                                ?: run {
+                                                    while (readingWaiters.get() > 0) delay(30)
+                                                    network.withPermit {
+                                                        engine.imageBytes(source, page)
+                                                    }
+                                                }
+                                        require(bytes.isNotEmpty()) { "图片数据为空" }
+                                        val filename = "$index.image"
+                                        val saved =
+                                            StoredPage(page, filename, digest(bytes), bytes.size)
+                                        // Hold the permit through disk commit so slow storage
+                                        // cannot accumulate more full images in memory.
+                                        lock.withLock {
+                                            current(initial.id, token)
+                                            val folder =
+                                                File(offline, initial.id).apply { mkdirs() }
+                                            atomicWrite(File(folder, filename), bytes)
+                                            appendProgress(initial.id, index, saved)
+                                            manifest =
+                                                manifest.copy(
+                                                    entries = manifest.entries + (index to saved)
+                                                )
+                                            manifests[initial.id] = manifest
+                                            _downloads.value =
+                                                _downloads.value.map {
+                                                    if (it.id == initial.id)
+                                                        it.copy(
+                                                            completed = manifest.entries.size,
+                                                            total = pages.size,
+                                                        )
+                                                    else it
+                                                }
+                                            // The durable journal recovers progress without
+                                            // rewriting the entire library for every image.
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                require(bytes.isNotEmpty()) { "图片数据为空" }
-                lock.withLock {
-                    current(initial.id, token)
-                    val folder = File(offline, initial.id).apply { mkdirs() }
-                    val filename = "$index.image"
-                    atomicWrite(File(folder, filename), bytes)
-                    val saved = StoredPage(page, filename, digest(bytes), bytes.size)
-                    manifest = manifest.copy(entries = manifest.entries + (index to saved))
-                    saveManifest(initial.id, manifest)
-                    _downloads.value =
-                        _downloads.value.map {
-                            if (it.id == initial.id)
-                                it.copy(completed = manifest.entries.size, total = pages.size)
-                            else it
-                        }
-                    // The chapter manifest is durable above. Recovery rebuilds page counts from
-                    // it, avoiding rewriting the entire library for every downloaded image.
-                }
+            }
+            lock.withLock {
+                current(initial.id, token)
+                saveManifest(initial.id, manifest)
             }
             updateDownload(initial.id, token) {
                 it.copy(state = "completed", completed = pages.size, total = pages.size, error = "")
@@ -611,9 +665,7 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
             offlineImageFile(chapter, pageIndex)?.let {
                 return@withContext it
             }
-            val name =
-                digest((work.key + "|" + page.url + "|" + page.encoding).toByteArray()) + ".image"
-            val cached = File(cache, name)
+            val cached = readingCacheFile(work, page)
             if (cached.exists() && cached.length() > 0) {
                 cached.setLastModified(System.currentTimeMillis())
                 return@withContext cached
@@ -707,6 +759,46 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
             }
             .getOrDefault(false)
 
+    private fun readingCacheFile(work: MangaWork, page: MangaPage) =
+        File(
+            cache,
+            digest((work.key + "|" + page.url + "|" + page.encoding).toByteArray()) + ".image",
+        )
+
+    private fun cachedImageBytes(work: MangaWork, page: MangaPage): ByteArray? =
+        runCatching {
+                val file = readingCacheFile(work, page)
+                if (file.length() !in 1..64L * 1024 * 1024) null
+                else file.readBytes().takeIf { SourceParsing.validImage(it) }
+            }
+            .getOrNull()
+
+    private fun storedPageJson(index: Int, page: StoredPage) =
+        JSONObject()
+            .put("index", index)
+            .put("page", pageJson(page.page))
+            .put("filename", page.filename)
+            .put("digest", page.digest)
+            .put("bytes", page.bytes)
+
+    private fun readStoredPage(json: JSONObject) =
+        StoredPage(
+            readPage(json.getJSONObject("page")),
+            json.getString("filename"),
+            json.getString("digest"),
+            json.getInt("bytes"),
+        )
+
+    // Append a fixed-size durable record instead of rewriting the growing full manifest.
+    // Leading newlines isolate a torn final record from subsequent retries after an I/O failure.
+    private fun appendProgress(id: String, index: Int, page: StoredPage) {
+        val record = "\n" + storedPageJson(index, page).toString() + "\n"
+        FileOutputStream(File(File(offline, id), "progress.jsonl"), true).use {
+            it.write(record.toByteArray())
+            it.fd.sync()
+        }
+    }
+
     private fun saveManifest(id: String, manifest: Manifest) {
         val json =
             JSONObject()
@@ -716,16 +808,12 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
                 .put(
                     "entries",
                     array(manifest.entries.entries.sortedBy { it.key }) {
-                        JSONObject()
-                            .put("index", it.key)
-                            .put("page", pageJson(it.value.page))
-                            .put("filename", it.value.filename)
-                            .put("digest", it.value.digest)
-                            .put("bytes", it.value.bytes)
+                        storedPageJson(it.key, it.value)
                     },
                 )
         File(offline, id).mkdirs()
         atomicWrite(File(File(offline, id), "manifest.json"), json.toString().toByteArray())
+        File(File(offline, id), "progress.jsonl").delete()
         manifests[id] = manifest
     }
 
@@ -814,11 +902,12 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
         if (_sources.value.isEmpty()) _sources.value = engine.builtins
         _sources.value = BuiltinSourcePolicy.migrate(_sources.value)
         val retiredIDs = _sources.value.filter(BuiltinSourcePolicy::isRetired).map { it.id }.toSet()
-        _downloads.value = _downloads.value.map { task ->
-            if (task.work.sourceId in retiredIDs && task.state in setOf("queued", "running"))
-                task.copy(state = "paused", error = "来源已停用或删除")
-            else task
-        }
+        _downloads.value =
+            _downloads.value.map { task ->
+                if (task.work.sourceId in retiredIDs && task.state in setOf("queued", "running"))
+                    task.copy(state = "paused", error = "来源已停用或删除")
+                else task
+            }
         trimCacheLocked()
         _downloads.value.forEach { task ->
             runCatching {
@@ -833,20 +922,28 @@ class MangaRepository(context: Context, val engine: SourceEngine) {
                     data
                         .optJSONArray("entries")
                         .objects()
-                        .associate {
-                            it.getInt("index") to
-                                StoredPage(
-                                    readPage(it.getJSONObject("page")),
-                                    it.getString("filename"),
-                                    it.getString("digest"),
-                                    it.getInt("bytes"),
-                                )
-                        }
+                        .associate { it.getInt("index") to readStoredPage(it) }
                         .filter { (index, saved) ->
                             index in pages.indices &&
                                 saved.page == pages[index] &&
                                 validPage(File(offline, task.id), saved)
                         }
+                        .toMutableMap()
+                val journal = File(File(offline, task.id), "progress.jsonl")
+                if (journal.exists())
+                    journal.forEachLine { line ->
+                        runCatching {
+                            val record = JSONObject(line)
+                            val index = record.getInt("index")
+                            val saved = readStoredPage(record)
+                            if (
+                                index in pages.indices &&
+                                    saved.page == pages[index] &&
+                                    validPage(File(offline, task.id), saved)
+                            )
+                                entries[index] = saved
+                        }
+                    }
                 manifests[task.id] = Manifest(pages, entries)
             }
         }

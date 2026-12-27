@@ -305,6 +305,45 @@ class SourceEngineTest {
         }
 
     @Test
+    fun haokanReusesVerifiedDirectoryButRefreshesForNewChapters() =
+        runBlocking<Unit> {
+            val s = source("haokan-mccms")
+            val work = MangaWork(s.id, s.baseUrl + "comic_hero.html", "测试漫画")
+            fun chapter(index: Int) =
+                MangaChapter(work.key, s.baseUrl + "chapter_8_$index.html", "第${index}话", index)
+            fun directory(count: Int) =
+                "<i class='j-user-collect' data-id='8'></i><div class='chapter-list'>" +
+                    (1..count).joinToString("") { "<a href='${chapter(it).url}'>第${it}话</a>" } +
+                    "</div>"
+            var published = 3
+            var directoryRequests = 0
+            val e =
+                SourceEngine(
+                    SourceTransport { request ->
+                        if (request.url == work.url) {
+                            directoryRequests++
+                            directory(published).toByteArray()
+                        } else
+                            "<div class='comic-content'><img class='comic-image' src='https://images.test/1.png'></div>"
+                                .toByteArray()
+                    }
+                )
+            assertEquals(3, e.chapters(s, work).size)
+            (1..3).forEach { assertEquals(1, e.pages(s, chapter(it)).size) }
+            assertEquals(
+                "Each chapter must not re-fetch the entire verified work directory",
+                1,
+                directoryRequests,
+            )
+            published = 4
+            assertEquals(1, e.pages(s, chapter(4)).size)
+            assertEquals(2, directoryRequests)
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { e.pages(s, chapter(4).copy(url = s.baseUrl + "chapter_9_4.html")) }
+            }
+        }
+
+    @Test
     fun bothMccmsAdaptersRejectOtherWorksChaptersAndReadTheirDeclaredImages() =
         runBlocking<Unit> {
             for (kind in listOf("77-mccms", "haokan-mccms")) {

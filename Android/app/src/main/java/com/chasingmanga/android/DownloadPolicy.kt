@@ -4,6 +4,15 @@ package com.chasingmanga.android
 internal object DownloadPolicy {
     const val MAX_CHAPTERS = 4
     const val MAX_PER_WORK = 2
+    const val BACKGROUND_IMAGES = 14
+    const val IMAGES_PER_WORK = 4
+
+    fun imagesPerWork(kind: String?) =
+        when (kind) {
+            "haokan-mccms" -> 12
+            "guazi-html" -> 6
+            else -> IMAGES_PER_WORK
+        }
 
     fun next(queue: List<DownloadEntry>, active: List<DownloadEntry>): DownloadEntry? {
         if (active.size >= MAX_CHAPTERS) return null

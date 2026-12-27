@@ -51,9 +51,12 @@ private constructor(
     ) : this(null, transport, renderer)
 
     internal val context = context?.applicationContext
-    private val slots = Semaphore(6)
+    private val slots = Semaphore(REQUEST_SLOTS)
     private val client =
         OkHttpClient.Builder()
+            // Match transport permits so the default per-host limit cannot consume the
+            // two requests reserved for reading when background transfers are saturated.
+            .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = REQUEST_SLOTS })
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(35, TimeUnit.SECONDS)
             .callTimeout(60, TimeUnit.SECONDS)
@@ -413,6 +416,7 @@ private constructor(
     }
 
     companion object {
+        internal const val REQUEST_SLOTS = 16
         internal const val USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         internal val jsonKinds = setOf("mangadex-api", "xkcd-json", "json-declared-v1")

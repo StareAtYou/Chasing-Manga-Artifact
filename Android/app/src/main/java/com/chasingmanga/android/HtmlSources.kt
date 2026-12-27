@@ -3,11 +3,49 @@ package com.chasingmanga.android
 import com.chasingmanga.android.SourceParsing.objects
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 internal class HtmlSources(private val engine: SourceEngine) {
+    private data class DirectoryKey(val source: MangaSource, val work: String)
+
+    private data class VerifiedDirectory(val chapters: List<MangaChapter>, val expires: Long)
+
+    private class DirectoryEntry {
+        val mutex = Mutex()
+        @Volatile var verified: VerifiedDirectory? = null
+    }
+
+    private val directories = LinkedHashMap<DirectoryKey, DirectoryEntry>(32, 0.75f, true)
+
+    private fun directoryEntry(source: MangaSource, work: MangaWork): DirectoryEntry =
+        synchronized(directories) {
+            val entry = directories.getOrPut(DirectoryKey(source, work.key)) { DirectoryEntry() }
+            while (directories.size > 32) directories.remove(directories.keys.first())
+            entry
+        }
+
+    private suspend fun mccmsDirectory(
+        source: MangaSource,
+        work: MangaWork,
+        chapter: MangaChapter,
+    ): List<MangaChapter> {
+        val entry = directoryEntry(source, work)
+        return entry.mutex.withLock {
+            val cached = entry.verified
+            if (
+                cached != null &&
+                    cached.expires > System.nanoTime() &&
+                    cached.chapters.any { it.url == chapter.url }
+            )
+                cached.chapters
+            else chapters(source, work)
+        }
+    }
+
     private suspend fun doc(
         source: MangaSource,
         url: String,
@@ -377,6 +415,9 @@ internal class HtmlSources(private val engine: SourceEngine) {
                 else link.text()
             result += MangaChapter(work.key, url, chapterTitle, result.size, access)
         }
+        if (source.kind.endsWith("-mccms") && result.isNotEmpty())
+            directoryEntry(source, work).verified =
+                VerifiedDirectory(result, System.nanoTime() + 120_000_000_000L)
         return result
     }
 
@@ -421,7 +462,13 @@ internal class HtmlSources(private val engine: SourceEngine) {
                 val workUrl = chapter.workKey.substringAfter('|')
                 require(isWork(source, workUrl))
                 val work = MangaWork(source.id, workUrl, "")
-                require(chapters(source, work).any { it.url == chapter.url }) { "章节不属于当前作品" }
+                require(
+                    mccmsDirectory(source, work, chapter).any {
+                        it.url == chapter.url && it.access == "available"
+                    }
+                ) {
+                    "章节不属于当前作品或已受限"
+                }
                 return imagePages(
                     doc(source, chapter.url),
                     ".comic-content img.comic-image",
