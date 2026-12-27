@@ -38,7 +38,7 @@ Swift / SwiftUI 原生漫画阅读器，支持 iOS 17+ 与 macOS 14+，每端保
 
 ## Android
 
-Kotlin / Jetpack Compose 原生安卓客户端，当前版本 0.4.1，最低 Android 8.0，使用同样的书架、推荐、发现、更新四页与漫画源、阅读、离线下载功能。构建说明见 [Android 工程](Android/README.md)，签名 APK 由 `scripts/package-android.sh` 生成到本地交付目录。
+Kotlin / Jetpack Compose 原生安卓客户端，当前版本 0.4.5，最低 Android 8.0，使用同样的书架、推荐、发现、更新四页与漫画源、阅读、离线下载功能。构建说明见 [Android 工程](Android/README.md)，签名 APK 由 `scripts/package-android.sh` 生成到本地交付目录。
 
 ## macOS 直接使用
 

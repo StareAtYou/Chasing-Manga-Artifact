@@ -1,4 +1,7 @@
-@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@file:OptIn(
+    androidx.compose.foundation.ExperimentalFoundationApi::class,
+    kotlinx.coroutines.FlowPreview::class,
+)
 
 package com.chasingmanga.android.ui
 
@@ -6,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Rect
+import android.util.LruCache
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
@@ -25,6 +29,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.chasingmanga.android.*
@@ -32,8 +37,8 @@ import java.io.File
 import kotlin.math.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 private data class PageAsset(val file: File, val width: Int, val height: Int) {
     val slices: Int
@@ -46,8 +51,8 @@ private data class ReaderItem(
     val pageIndex: Int,
     val slice: Int = 0,
 ) {
-    val key
-        get() = "${chapter.key}:$pageIndex:$slice"
+    val assetKey = "${chapter.key}:$pageIndex"
+    val key = "$assetKey:$slice"
 }
 
 private class ReaderSession(
@@ -59,71 +64,218 @@ private class ReaderSession(
     val pages = mutableStateMapOf<String, List<MangaPage>>()
     val assets = mutableStateMapOf<String, PageAsset>()
     val errors = mutableStateMapOf<String, String>()
-    val loading = mutableStateMapOf<String, Boolean>()
-    var chapterLoading by mutableStateOf(false)
-    val rows: List<ReaderItem>
-        get() =
-            loaded.flatMap { chapter ->
-                pages[chapter.key].orEmpty().flatMapIndexed { index, page ->
-                    List(assets["${chapter.key}:$index"]?.slices ?: 1) { slice ->
-                        ReaderItem(chapter, page, index, slice)
-                    }
-                }
+    private val chapterJobs = mutableMapOf<String, Job>()
+    private val assetJobs = mutableMapOf<String, Job>()
+    val slices = SliceCache(scope)
+    val pagerRows by derivedStateOf {
+        loaded.flatMap { chapter ->
+            pages[chapter.key].orEmpty().mapIndexed { index, page ->
+                ReaderItem(chapter, page, index)
             }
+        }
+    }
+    val rows by derivedStateOf {
+        buildList {
+            for (row in pagerRows) {
+                add(row)
+                val count = assets[row.assetKey]?.slices ?: 1
+                for (slice in 1 until count) add(row.copy(slice = slice))
+            }
+        }
+    }
+    val rowIndices by derivedStateOf { rows.withIndex().associate { it.value.key to it.index } }
 
-    private val chapterLock = Mutex()
+    private fun discard(chapter: MangaChapter) {
+        loaded.remove(chapter)
+        val oldPages = pages.remove(chapter.key).orEmpty()
+        for (index in oldPages.indices) {
+            val key = "${chapter.key}:$index"
+            assetJobs[key]?.cancel()
+            assets.remove(key)
+            errors.remove(key)
+        }
+    }
 
-    suspend fun loadChapter(chapter: MangaChapter) =
-        chapterLock.withLock {
-            if (loaded.any { it.key == chapter.key }) return@withLock
-            chapterLoading = true
+    fun focus(chapter: MangaChapter, directory: List<MangaChapter>) {
+        // A directory jump must not splice two unrelated runs together.
+        val index = directory.indexOfFirst { it.key == chapter.key }
+        if (index < 0) return
+        val keep = directory.subList(max(0, index - 1), min(directory.size, index + 2))
+        loaded.toList().filterNot { old -> keep.any { it.key == old.key } }.forEach(::discard)
+    }
+
+    // Calls for the same chapter share work. A slow previous chapter must never block the next one.
+    suspend fun loadChapter(chapter: MangaChapter, edge: MangaChapter? = null) {
+        if (pages.containsKey(chapter.key)) return
+        chapterJobs[chapter.key]?.let {
+            it.join()
+            if (edge != null || pages.containsKey(chapter.key)) return
+        }
+        coroutineScope {
+            chapterJobs[chapter.key] = coroutineContext.job
+            errors.remove(chapter.key)
             try {
                 val offline = vm.repo.offlinePages(chapter)
                 val result =
-                    if (offline.isNotEmpty()) offline else vm.engine.pages(vm.source(work), chapter)
+                    if (offline.isNotEmpty()) offline
+                    else withContext(Dispatchers.IO) { vm.engine.pages(vm.source(work), chapter) }
                 require(result.isNotEmpty()) { "此章节没有可读取页面" }
+                if (edge != null) {
+                    val before = chapter.ordinal < edge.ordinal
+                    val index = if (before) result.lastIndex else 0
+                    val boundary = ReaderItem(chapter, result[index], index)
+                    // Publish the seam at its measured height, especially when prepending long
+                    // pages.
+                    loadAsset(boundary)?.join()
+                    assets[boundary.assetKey]?.let { asset ->
+                        slices.warm(asset, if (before) asset.slices - 1 else 0)
+                    }
+                    if ((if (before) loaded.firstOrNull() else loaded.lastOrNull()) != edge) {
+                        assets.remove(boundary.assetKey)
+                        errors.remove(boundary.assetKey)
+                        return@coroutineScope
+                    }
+                }
                 pages[chapter.key] = result
                 val insertion = loaded.indexOfFirst { it.ordinal > chapter.ordinal }
                 if (insertion >= 0) loaded.add(insertion, chapter) else loaded.add(chapter)
-                errors.remove(chapter.key)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 errors[chapter.key] = e.localizedMessage ?: "章节载入失败"
             } finally {
-                chapterLoading = false
+                chapterJobs.remove(chapter.key)
             }
         }
+    }
 
-    fun assetKey(row: ReaderItem) = "${row.chapter.key}:${row.pageIndex}"
-
-    fun loadAsset(row: ReaderItem) {
-        val key = assetKey(row)
-        if (assets[key]?.file?.exists() == true || loading[key] == true) return
-        assets.remove(key)
-        loading[key] = true
+    fun loadAsset(row: ReaderItem, checkFile: Boolean = false): Job? {
+        val key = row.assetKey
+        assetJobs[key]?.let {
+            return it
+        }
+        val existing = assets[key]
+        if (existing != null && !checkFile) return null
         errors.remove(key)
-        scope.launch {
-            try {
-                val asset =
-                    withContext(Dispatchers.IO) {
-                        val file =
-                            vm.repo.offlineImageFile(row.chapter, row.pageIndex)
-                                ?: vm.repo.imageFile(work, row.page, row.chapter, row.pageIndex)
-                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        BitmapFactory.decodeFile(file.path, bounds)
-                        require(bounds.outWidth > 0 && bounds.outHeight > 0) { "图片数据无法解码" }
-                        PageAsset(file, bounds.outWidth, bounds.outHeight)
-                    }
-                assets[key] = asset
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                errors[key] = e.localizedMessage ?: "图片载入失败"
-            } finally {
-                loading[key] = false
+        val job =
+            scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    if (existing != null && withContext(Dispatchers.IO) { existing.file.exists() })
+                        return@launch
+                    assets.remove(key)
+                    assets[key] =
+                        withContext(Dispatchers.IO) {
+                            val file = vm.repo.imageFile(work, row.page, row.chapter, row.pageIndex)
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeFile(file.path, bounds)
+                            require(bounds.outWidth > 0 && bounds.outHeight > 0) { "图片数据无法解码" }
+                            PageAsset(file, bounds.outWidth, bounds.outHeight)
+                        }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    errors[key] = e.localizedMessage ?: "图片载入失败"
+                } finally {
+                    assetJobs.remove(key)
+                }
+            }
+        assetJobs[key] = job
+        job.start()
+        return job
+    }
+
+    fun prefetch(
+        first: Int,
+        last: Int,
+        directory: List<MangaChapter>,
+        readerScope: CoroutineScope,
+    ) {
+        val items = rows
+        val firstChapter = items[first].chapter
+        val lastChapter = items[last].chapter
+        // Keep a small contiguous window without evicting any partially visible chapter.
+        val start = loaded.indexOf(firstChapter)
+        val end = loaded.indexOf(lastChapter)
+        loaded.toList().forEachIndexed { index, chapter ->
+            if (index < start - 2 || index > end + 2) discard(chapter)
+        }
+        fun prepare(edge: MangaChapter, delta: Int) {
+            val position = directory.indexOfFirst { it.key == edge.key }
+            if (position < 0) return
+            val chapter = directory.getOrNull(position + delta) ?: return
+            if (chapter.key !in errors && chapter.key !in chapterJobs)
+                readerScope.launch { loadChapter(chapter, edge) }
+        }
+        // At most one extra chapter beyond either visible edge, even for one-page chapters.
+        if (first <= 6 && firstChapter == loaded.first()) prepare(loaded.first(), -1)
+        if (items.lastIndex - last <= 6 && lastChapter == loaded.last()) prepare(loaded.last(), 1)
+        for (distance in 1..3) {
+            for (index in listOf(last + distance, first - distance)) {
+                val row = items.getOrNull(index) ?: continue
+                if (row.assetKey in errors || row.chapter !in loaded) continue
+                val asset = assets[row.assetKey]
+                if (asset == null && assetJobs.size < 4) {
+                    val job = loadAsset(row)
+                    if (distance <= 2 && job != null)
+                        readerScope.launch {
+                            job.join()
+                            assets[row.assetKey]?.let {
+                                slices.warm(it, if (index < first) it.slices - 1 else 0)
+                            }
+                        }
+                } else if (asset != null && distance <= 2) slices.warm(asset, row.slice)
             }
         }
+    }
+}
+
+// Main-thread bookkeeping, with a shared, byte-bounded cache for visible and upcoming strips.
+private class SliceCache(private val scope: CoroutineScope) {
+    private data class Key(val asset: PageAsset, val slice: Int)
+
+    private val budget = (Runtime.getRuntime().maxMemory() / 8).coerceAtMost(32L * 1024 * 1024)
+    private val cache =
+        object : LruCache<Key, Bitmap>(budget.toInt()) {
+            override fun sizeOf(key: Key, value: Bitmap) = value.allocationByteCount
+        }
+    private val decoding = mutableMapOf<Key, Deferred<Result<Bitmap>>>()
+    private val slots = Semaphore(2)
+
+    fun cached(asset: PageAsset, slice: Int) = cache.get(Key(asset, slice))
+
+    fun warm(asset: PageAsset, slice: Int) {
+        if (decoding.size < 4 && cached(asset, slice) == null) request(Key(asset, slice))
+    }
+
+    suspend fun bitmap(asset: PageAsset, slice: Int): Bitmap =
+        cached(asset, slice) ?: request(Key(asset, slice)).await().getOrThrow()
+
+    private fun request(key: Key): Deferred<Result<Bitmap>> {
+        decoding[key]?.let {
+            return it
+        }
+        val task =
+            scope.async(start = CoroutineStart.LAZY) {
+                try {
+                    val bitmap =
+                        slots.withPermit {
+                            withContext(Dispatchers.IO) {
+                                decodeRegion(key.asset, key.slice).also { it.prepareToDraw() }
+                            }
+                        }
+                    cache.put(key, bitmap)
+                    Result.success(bitmap)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure<Bitmap>(e)
+                } finally {
+                    decoding.remove(key)
+                }
+            }
+        decoding[key] = task
+        task.start()
+        return task
     }
 }
 
@@ -145,9 +297,7 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
     var navigating by remember { mutableStateOf(false) }
     var navigationGeneration by remember { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
-    val pagerState = rememberPagerState {
-        session.loaded.flatMap { session.pages[it.key].orEmpty() }.size
-    }
+    val pagerState = rememberPagerState { session.pagerRows.size }
     val background =
         when (preferences.background) {
             "light" -> Color(0xFFF4F4F6)
@@ -158,12 +308,7 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
         vm.repo.history.value.firstOrNull { it.workKey == work.key && it.chapterUrl == initial.url }
     }
     val rows = session.rows
-    val pagerRows =
-        session.loaded.flatMap { chapter ->
-            session.pages[chapter.key].orEmpty().mapIndexed { index, page ->
-                ReaderItem(chapter, page, index)
-            }
-        }
+    val pagerRows = session.pagerRows
     var scale by remember { mutableFloatStateOf(1f) }
     var translation by remember { mutableStateOf(Offset.Zero) }
     LaunchedEffect(initial.key) {
@@ -183,7 +328,7 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
                     .indexOfFirst { it.chapter.key == initial.key && it.pageIndex == targetPage }
                     .coerceAtLeast(0)
             val target = rows[index]
-            if (session.errors.containsKey(session.assetKey(target))) {
+            if (session.errors.containsKey(target.assetKey)) {
                 // Keep the saved page visible even when its image cannot provide offset bounds.
                 if (preferences.mode == "scroll") {
                     listState.scrollToItem(index)
@@ -198,8 +343,8 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
                 return@LaunchedEffect
             }
             session.loadAsset(target)
-            if (session.assets.containsKey(session.assetKey(target))) {
-                val asset = session.assets[session.assetKey(target)]!!
+            if (session.assets.containsKey(target.assetKey)) {
+                val asset = session.assets[target.assetKey]!!
                 val originalOffset = ((initialProgress?.offset ?: 0f) * asset.height).toInt()
                 val slice = (originalOffset / 2048).coerceIn(0, asset.slices - 1)
                 val rowIndex =
@@ -226,62 +371,55 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
             }
         }
     }
+    LaunchedEffect(listState, preferences.mode, directory) {
+        if (preferences.mode != "scroll") return@LaunchedEffect
+        // Observe position by stable keys. Indices can change before LazyColumn remeasures a
+        // prepend.
+        snapshotFlow {
+                val visible = listState.layoutInfo.visibleItemsInfo
+                val indices = session.rowIndices
+                val first = visible.firstNotNullOfOrNull { indices[it.key] }
+                val last = visible.asReversed().firstNotNullOfOrNull { indices[it.key] }
+                if (restoring || switchingMode || navigating || first == null || last == null) null
+                else Triple(first, last, session.rows)
+            }
+            .filterNotNull()
+            .collect { (first, last, items) ->
+                val row = items[first]
+                current = row.chapter
+                currentPage = row.pageIndex
+                session.prefetch(first, last, directory, this)
+            }
+    }
     LaunchedEffect(listState, preferences.mode) {
-        if (preferences.mode == "scroll")
-            snapshotFlow {
-                    Triple(
-                        listState.layoutInfo.visibleItemsInfo.firstOrNull()?.key as? String,
-                        listState.firstVisibleItemScrollOffset,
-                        restoring || switchingMode || navigating,
+        if (preferences.mode != "scroll") return@LaunchedEffect
+        // Only disk writes wait for scrolling to settle.
+        snapshotFlow {
+                val layout = listState.layoutInfo
+                val key = layout.visibleItemsInfo.firstOrNull()?.key
+                val row = session.rowIndices[key]?.let { session.rows[it] }
+                if (restoring || switchingMode || navigating || row == null) null
+                else Triple(row, listState.firstVisibleItemScrollOffset, layout.viewportSize.width)
+            }
+            .debounce(180)
+            .filterNotNull()
+            .collect { (row, offset, width) ->
+                val asset = session.assets[row.assetKey]
+                val fraction =
+                    if (asset != null)
+                        (row.slice * 2048 +
+                            offset.toFloat() * asset.width / width.coerceAtLeast(1)) / asset.height
+                    else 0f
+                vm.repo.saveProgress(
+                    ReadingProgress(
+                        work.key,
+                        row.chapter.url,
+                        row.chapter.title,
+                        row.pageIndex,
+                        fraction.coerceIn(0f, .999999f),
                     )
-                }
-                .debounce(180)
-                .collect { (key, offset, isRestoring) ->
-                    val index = session.rows.indexOfFirst { it.key == key }
-                    val row = session.rows.getOrNull(index) ?: return@collect
-                    if (!isRestoring) {
-                        current = row.chapter
-                        currentPage = row.pageIndex
-                        val asset = session.assets[session.assetKey(row)]
-                        val width = listState.layoutInfo.viewportSize.width.coerceAtLeast(1)
-                        val fraction =
-                            if (asset != null)
-                                (row.slice * 2048 + offset.toFloat() * asset.width / width) /
-                                    asset.height
-                            else 0f
-                        vm.repo.saveProgress(
-                            ReadingProgress(
-                                work.key,
-                                row.chapter.url,
-                                row.chapter.title,
-                                row.pageIndex,
-                                fraction.coerceIn(0f, .999999f),
-                            )
-                        )
-                        val first = session.loaded.firstOrNull()
-                        val last = session.loaded.lastOrNull()
-                        if (!session.chapterLoading && first != null && index <= 1) {
-                            val previous =
-                                directory.getOrNull(
-                                    directory.indexOfFirst { it.key == first.key } - 1
-                                )
-                            if (previous != null) {
-                                session.loadChapter(previous)
-                            }
-                        }
-                        if (
-                            !session.chapterLoading &&
-                                last != null &&
-                                index >= session.rows.size - 3
-                        ) {
-                            val next =
-                                directory.getOrNull(
-                                    directory.indexOfFirst { it.key == last.key } + 1
-                                )
-                            if (next != null) session.loadChapter(next)
-                        }
-                    }
-                }
+                )
+            }
     }
     LaunchedEffect(pagerState, preferences.mode) {
         if (preferences.mode == "paged")
@@ -293,12 +431,7 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
                     )
                 }
                 .collect { (index, _, isRestoring) ->
-                    val all =
-                        session.loaded.flatMap { chapter ->
-                            session.pages[chapter.key].orEmpty().mapIndexed { pageIndex, page ->
-                                ReaderItem(chapter, page, pageIndex)
-                            }
-                        }
+                    val all = session.pagerRows
                     val row = all.getOrNull(index) ?: return@collect
                     if (!isRestoring) {
                         current = row.chapter
@@ -311,7 +444,7 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
                                 row.pageIndex,
                             )
                         )
-                        if (index >= all.lastIndex - 1 && !session.chapterLoading) {
+                        if (index >= all.lastIndex - 1) {
                             val last = session.loaded.lastOrNull()
                             val next =
                                 directory.getOrNull(
@@ -338,7 +471,7 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
                     vm.repo.setPreferences(preferences.copy(mode = mode))
                     if (mode == "paged") {
                         val index =
-                            pagerRows.indexOfFirst {
+                            session.pagerRows.indexOfFirst {
                                 it.chapter.key == targetChapter && it.pageIndex == targetPage
                             }
                         if (index >= 0) pagerState.scrollToPage(index)
@@ -368,14 +501,14 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
             scope.launch {
                 try {
                     session.loadChapter(chapter)
+                    if (chapter.key !in session.pages) {
+                        vm.message = session.errors[chapter.key]
+                        return@launch
+                    }
+                    session.focus(chapter, directory)
                     val target =
                         session.rows.firstOrNull { it.chapter.key == chapter.key } ?: return@launch
-                    session.loadAsset(target)
-                    snapshotFlow {
-                            session.assets.containsKey(session.assetKey(target)) ||
-                                session.errors.containsKey(session.assetKey(target))
-                        }
-                        .first { it }
+                    session.loadAsset(target)?.join()
                     if (preferences.mode == "scroll") {
                         // Newly loaded pages must reach the list before its position can be
                         // addressed.
@@ -391,14 +524,7 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
                         val index = session.rows.indexOfFirst { it.key == target.key }
                         if (index >= 0) listState.scrollToItem(index)
                     } else {
-                        val paged =
-                            session.loaded
-                                .flatMap { c ->
-                                    session.pages[c.key].orEmpty().mapIndexed { i, p ->
-                                        ReaderItem(c, p, i)
-                                    }
-                                }
-                                .indexOfFirst { it.key == target.key }
+                        val paged = session.pagerRows.indexOfFirst { it.key == target.key }
                         if (paged >= 0) pagerState.scrollToPage(paged)
                     }
                     current = chapter
@@ -510,11 +636,13 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
             current.title,
             fontWeight = FontWeight.Bold,
             fontSize = 28.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier =
                 Modifier.testTag("reader-current-title")
                     .padding(horizontal = 20.dp, vertical = 12.dp),
         )
-        if (session.chapterLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+
         session.errors[current.key]?.let {
             Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(20.dp))
             TextButton({ scope.launch { session.loadChapter(current) } }) { Text("重试章节") }
@@ -553,30 +681,31 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
                     userScrollEnabled = scale <= 1.01f,
                 ) {
                     items(rows, key = { it.key }) { row ->
-                        LaunchedEffect(row.key) { session.loadAsset(row) }
-                        val asset = session.assets[session.assetKey(row)]
+                        LaunchedEffect(row.assetKey) { session.loadAsset(row, checkFile = true) }
+                        val asset = session.assets[row.assetKey]
                         if (asset == null)
-                            PagePlaceholder(session.errors[session.assetKey(row)]) {
-                                session.loadAsset(row)
-                            }
+                            PagePlaceholder(session.errors[row.assetKey]) { session.loadAsset(row) }
                         else
-                            ImageSlice(asset, row.slice, Modifier.fillMaxWidth()) {
-                                session.assets.remove(session.assetKey(row))
+                            ImageSlice(session.slices, asset, row.slice, Modifier.fillMaxWidth()) {
+                                session.assets.remove(row.assetKey)
                                 session.loadAsset(row)
                             }
                     }
-                    item(key = "reader-end") {
+                    // Keep a pending boundary compact and never anchor a fling to a moving footer.
+                    val last = session.loaded.lastOrNull()
+                    val lastIndex = directory.indexOfFirst { it.key == last?.key }
+                    val next = if (lastIndex >= 0) directory.getOrNull(lastIndex + 1) else null
+                    item(key = "reader-end-${last?.key}") {
                         Column(
-                            Modifier.fillMaxWidth().fillParentMaxHeight().padding(20.dp),
+                            Modifier.fillMaxWidth()
+                                .then(
+                                    if (next == null) Modifier.fillParentMaxHeight() else Modifier
+                                )
+                                .padding(20.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            if (session.chapterLoading) CircularProgressIndicator()
+                            if (navigating) CircularProgressIndicator()
                             else {
-                                val last = session.loaded.lastOrNull()
-                                val next =
-                                    directory.getOrNull(
-                                        directory.indexOfFirst { it.key == last?.key } + 1
-                                    )
                                 if (next != null)
                                     TextButton({ navigate(next) }) { Text("下一章 · ${next.title}") }
                                 else
@@ -598,24 +727,27 @@ fun ReaderScreen(vm: MangaViewModel, work: MangaWork, initial: MangaChapter) {
                     modifier = Modifier.fillMaxSize().then(zoom),
                 ) { index ->
                     pagerRows.getOrNull(index)?.let { row ->
-                        LaunchedEffect(row.key) { session.loadAsset(row) }
-                        val asset = session.assets[session.assetKey(row)]
+                        LaunchedEffect(row.assetKey) { session.loadAsset(row, checkFile = true) }
+                        val asset = session.assets[row.assetKey]
                         if (asset == null)
-                            PagePlaceholder(session.errors[session.assetKey(row)]) {
-                                session.loadAsset(row)
-                            }
+                            PagePlaceholder(session.errors[row.assetKey]) { session.loadAsset(row) }
                         else if (asset.height > asset.width * 2.2)
                             LazyColumn(Modifier.fillMaxSize()) {
                                 items(asset.slices, key = { it }) { slice ->
-                                    ImageSlice(asset, slice, Modifier.fillMaxWidth()) {
-                                        session.assets.remove(session.assetKey(row))
+                                    ImageSlice(
+                                        session.slices,
+                                        asset,
+                                        slice,
+                                        Modifier.fillMaxWidth(),
+                                    ) {
+                                        session.assets.remove(row.assetKey)
                                         session.loadAsset(row)
                                     }
                                 }
                             }
                         else
                             PagedImage(asset) {
-                                session.assets.remove(session.assetKey(row))
+                                session.assets.remove(row.assetKey)
                                 session.loadAsset(row)
                             }
                     }
@@ -701,15 +833,21 @@ private fun PagePlaceholder(error: String?, retry: () -> Unit) {
 }
 
 @Composable
-private fun ImageSlice(asset: PageAsset, slice: Int, modifier: Modifier, retry: () -> Unit) {
+private fun ImageSlice(
+    cache: SliceCache,
+    asset: PageAsset,
+    slice: Int,
+    modifier: Modifier,
+    retry: () -> Unit,
+) {
     val height = min(2048, asset.height - slice * 2048)
     var error by remember(asset.file.path, slice) { mutableStateOf<String?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
-    var bitmap by remember(asset.file.path, slice, attempt) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(asset.file.path, slice, attempt) {
-        bitmap = null
+    var bitmap by remember(asset, slice, attempt) { mutableStateOf(cache.cached(asset, slice)) }
+    LaunchedEffect(asset, slice, attempt) {
+        if (bitmap != null) return@LaunchedEffect
         try {
-            bitmap = withContext(Dispatchers.IO) { decodeRegion(asset, slice) }
+            bitmap = cache.bitmap(asset, slice)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
